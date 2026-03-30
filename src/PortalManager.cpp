@@ -381,13 +381,18 @@ const char kPortalPage[] PROGMEM = R"html(
       return response.json();
     }
 
+    // Prevent the polling interval from overriding the slider while the user
+    // is dragging or immediately after a command is sent (camera needs time to
+    // confirm the new angle via the status endpoint).
+    let isDragging = false;
+    let panLockoutUntil = 0;
+
     async function refreshStatus() {
       try {
         const data = await requestJson('/api/status');
         ui.heartRate.textContent = data.heartRate;
         ui.spo2.textContent = data.spo2;
         ui.sensorMeta.textContent = data.sensorMeta;
-        ui.panValue.textContent = data.cameraPan;
         ui.cameraMeta.textContent = data.cameraReachable ? 'Camera online' : 'Camera offline';
         ui.portalState.textContent = data.portalActive ? 'AP live' : 'AP down';
         ui.cameraState.textContent = data.cameraReachable ? 'Reachable' : 'No response';
@@ -397,11 +402,16 @@ const char kPortalPage[] PROGMEM = R"html(
         ui.alertCount.textContent = data.sosSentCount;
         ui.messageCount.textContent = data.messagesTx + ' / ' + data.messagesRx;
         ui.uptimeValue.textContent = Math.floor(data.uptimeMs / 1000) + 's';
-        ui.panSlider.value = data.cameraPan;
-        ui.sliderEcho.textContent = data.cameraPan + ' deg';
         ui.streamLabel.textContent = data.cameraStreamUrl;
         if (ui.cameraFeed.getAttribute('src') !== data.cameraStreamUrl) {
           ui.cameraFeed.setAttribute('src', data.cameraStreamUrl);
+        }
+        // Only sync slider and pan readout from the camera when the user is
+        // not touching the control and no pending command is in flight.
+        if (!isDragging && Date.now() > panLockoutUntil) {
+          ui.panValue.textContent = data.cameraPan;
+          ui.panSlider.value = data.cameraPan;
+          ui.sliderEcho.textContent = data.cameraPan + ' deg';
         }
       } catch (error) {
         ui.cameraState.textContent = 'Portal sync error';
@@ -414,9 +424,26 @@ const char kPortalPage[] PROGMEM = R"html(
     }
 
     async function sendPan(value) {
-      await requestJson('/api/camera/pan?value=' + encodeURIComponent(value), { method: 'POST' });
+      const degrees = parseInt(value, 10);
+      // Optimistic update: reflect the new angle immediately so the user gets
+      // instant feedback without waiting for the camera to confirm.
+      ui.panValue.textContent = degrees;
+      ui.panSlider.value = degrees;
+      ui.sliderEcho.textContent = degrees + ' deg';
+      // Lock the slider against status-poll overrides for 2.5 s — enough time
+      // for cameraTask to forward the command and the camera to confirm.
+      panLockoutUntil = Date.now() + 2500;
+      try {
+        await requestJson('/api/camera/pan?value=' + encodeURIComponent(degrees), { method: 'POST' });
+      } catch (_) { /* command queued even if fetch throws on non-2xx */ }
       refreshStatus();
     }
+
+    // Track whether the user is actively dragging the slider so that the
+    // polling interval cannot snap the control to a stale value mid-drag.
+    ui.panSlider.addEventListener('pointerdown', () => { isDragging = true; });
+    ui.panSlider.addEventListener('pointerup',   () => { isDragging = false; });
+    ui.panSlider.addEventListener('pointercancel', () => { isDragging = false; });
 
     ui.panSlider.addEventListener('input', (event) => {
       ui.sliderEcho.textContent = event.target.value + ' deg';
