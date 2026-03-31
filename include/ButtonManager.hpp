@@ -29,9 +29,10 @@ class ButtonManager {
 
   bool updateButton(ButtonDescriptor& button, uint32_t nowMs, ButtonEvent& event);
 
-  ButtonDescriptor buttons_[2]{
-      {ButtonId::Navigation, config::kNavButtonPin, {}},
-      {ButtonId::Sos, config::kSosButtonPin, {}},
+  ButtonDescriptor buttons_[3]{
+      {ButtonId::Up,     config::kUpButtonPin,     {}},
+      {ButtonId::Down,   config::kDownButtonPin,   {}},
+      {ButtonId::Select, config::kSelectButtonPin, {}},
   };
 };
 

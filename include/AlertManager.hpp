@@ -5,13 +5,20 @@
 
 namespace app {
 
-class AlertManager {
+// ---------------------------------------------------------------------------
+// CommandManager — stateless tactical-command state machine.
+// All methods take a const& current state and return a new state.
+// ---------------------------------------------------------------------------
+class CommandManager {
  public:
-  AlertState trigger(AlertLevel level, const AlertState& current,
-                     uint32_t nowMs) const;
-  AlertState markTransmitted(const AlertState& current) const;
-  AlertState clearIfExpired(const AlertState& current, uint32_t nowMs) const;
-  AlertState clear(const AlertState& current, uint32_t nowMs) const;
+    CommandState trigger(CommandType cmd, const CommandState& current,
+                         uint32_t nowMs) const;
+    CommandState markTransmitted(const CommandState& current) const;
+    CommandState clearIfExpired(const CommandState& current, uint32_t nowMs) const;
+    CommandState clear(const CommandState& current, uint32_t nowMs) const;
 };
+
+// Backward-compatible alias so existing code that refers to AlertManager compiles.
+using AlertManager = CommandManager;
 
 }  // namespace app

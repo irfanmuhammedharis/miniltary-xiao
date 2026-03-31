@@ -1,8 +1,9 @@
 #pragma once
 
 #include <Arduino.h>
-#include <DFRobot_BloodOxygen_S.h>
+#include <MAX30105.h>
 #include <Wire.h>
+#include <heartRate.h>
 
 #include "AppConfig.hpp"
 #include "AppTypes.hpp"
@@ -17,23 +18,35 @@ class SensorManager {
 
  private:
   bool beginHardwareBackend();
-  TelemetryData hardwareSample(uint32_t nowMs);
-  bool probeDevice(uint8_t address);
-  bool plausibleReading(int32_t heartRateBpm, int32_t spo2Percent) const;
+  void processSample(uint32_t ir, uint32_t red, uint32_t nowMs);
   TelemetryData invalidSample(uint32_t nowMs) const;
   TelemetryData simulatedSample(uint32_t nowMs) const;
-  TelemetryData smoothedSample(uint32_t nowMs, uint16_t heartRateBpm,
-                               uint8_t spo2Percent);
 
+  MAX30105 sensor_;
   TwoWire* wire_{nullptr};
-  DFRobot_BloodOxygen_S_I2C sensor_{&Wire, config::kPulseOxAddress};
-  bool sensorDetected_{false};
-  bool backendReady_{false};
+  bool     sensorDetected_{false};
+  bool     backendReady_{false};
   uint32_t backendStartMs_{0};
+
+  // Beat detection (SparkFun heartRate library)
+  uint32_t lastBeatMs_{0};
   uint16_t heartRateWindow_[4]{};
-  uint8_t spo2Window_[4]{};
-  size_t sampleWindowCount_{0};
-  size_t sampleWindowCursor_{0};
+  uint8_t  hrWindowCount_{0};
+  uint8_t  hrWindowCursor_{0};
+
+  // SpO2 ratio estimation (exponential DC tracking + AC RMS)
+  float    irDcEstimate_{0.0f};
+  float    redDcEstimate_{0.0f};
+  float    irAcSqSum_{0.0f};
+  float    redAcSqSum_{0.0f};
+  uint16_t ratioSampleCount_{0};
+  uint8_t  lastSpO2_{0};
+  bool     spO2Initialized_{false};
+
+  // Finger detection + debug
+  uint32_t lastIrValue_{0};
+  uint32_t lastRedValue_{0};
+  uint32_t lastDebugPrintMs_{0};
 };
 
 }  // namespace app
