@@ -6,11 +6,33 @@
 
 namespace app {
 
+// ---------------------------------------------------------------------------
+// Module-local constants
+// ---------------------------------------------------------------------------
+namespace {
+// IR ADC count below which no finger is considered present.
+// With adcRange=16384, a resting no-finger reading is ~1000-5000;
+// a good finger contact reads 50000-200000.
+constexpr uint32_t kIrFingerThreshold = 15000U;
+// SpO2 bootstrap: seed DC estimates once signal is strong enough
+constexpr uint32_t kSpO2BootstrapIr   = 15000U;
+// If the FIFO delivers zero new samples for this long while a finger is
+// present, assume the chip has stalled and reinitialise.
+constexpr uint32_t kSensorRecoveryMs  = 20000U;
+// Minimum AC/DC modulation depth to accept a SpO2 computation.
+// Below ~0.5 % the signal is too weak — likely motion artefact or poor contact.
+constexpr float    kMinModDepth       = 0.005f;
+// EMA alpha for SpO2 smoothing (≈ 4-sample time constant)
+constexpr float    kSpO2EmaAlpha      = 0.25f;
+}  // namespace
+
 SensorManager::SensorManager() = default;
 
 void SensorManager::begin(TwoWire& wire) {
     wire_ = &wire;
-    backendStartMs_ = millis();
+    const uint32_t nowMs = millis();
+    backendStartMs_   = nowMs;
+    lastFifoSampleMs_ = nowMs;
 
     if (config::kSensorSimulationEnabled) {
         sensorDetected_ = false;
@@ -19,8 +41,6 @@ void SensorManager::begin(TwoWire& wire) {
         return;
     }
 
-    // SparkFun begin() probes the chip Part-ID register at 0x57.
-    // Returns true for MAX30102 / MAX30105.
     sensorDetected_ = sensor_.begin(*wire_, I2C_SPEED_FAST, config::kPulseOxAddress);
     backendReady_   = false;
 
@@ -35,19 +55,35 @@ void SensorManager::begin(TwoWire& wire) {
 }
 
 bool SensorManager::beginHardwareBackend() {
-    // Configure MAX30102 for SpO2 mode:
-    //   ledBrightness  = 60  (0x3C, moderate)
-    //   sampleAverage  = 4   (hardware averages 4 raw samples → effective 25 Hz)
-    //   ledMode        = 2   (Red + IR for SpO2)
-    //   sampleRate     = 100 (÷ avg 4 = 25 effective samples/sec)
-    //   pulseWidth     = 411 (18-bit ADC resolution)
-    //   adcRange       = 4096
-    // ledBrightness=0x7F (127, ~24.8 mA), sampleAverage=4, ledMode=2 (Red+IR),
-    // sampleRate=100 (÷4 avg = 25 Hz effective), pulseWidth=411 (18-bit), adcRange=4096
-    sensor_.setup(0x7F, 4, 2, 100, 411, 4096);
-
-    backendStartMs_ = millis();
+    // ledBrightness=0x3F (~12.5 mA) — 0x7F caused ADC saturation (IR=262143)
+    //   when finger pressed directly on sensor, giving flat line, no beats.
+    // adcRange=16384 — 4× larger full-scale prevents saturation; same 18-bit
+    //   ADC now spans 4× more signal before clipping.
+    // sampleAverage=4, ledMode=2 (Red+IR), sampleRate=100 (25 Hz effective),
+    // pulseWidth=411 (18-bit resolution)
+    sensor_.setup(0x3F, 4, 2, 100, 411, 16384);
+    backendStartMs_   = millis();
+    lastFifoSampleMs_ = backendStartMs_;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Reset all signal-processing state (called when finger is removed)
+// ---------------------------------------------------------------------------
+void SensorManager::resetSignalState() {
+    for (uint8_t i = 0; i < kHrWindowSize; i++) heartRateWindow_[i] = 0;
+    hrWindowCount_    = 0;
+    hrWindowCursor_   = 0;
+    lastBeatMs_       = 0;
+    irDcEstimate_     = 0.0f;
+    redDcEstimate_    = 0.0f;
+    irAcSqSum_        = 0.0f;
+    redAcSqSum_       = 0.0f;
+    ratioSampleCount_ = 0;
+    lastSpO2_         = 0;
+    spO2Ema_          = 0.0f;
+    spO2Initialized_  = false;
+    spO2EmaInit_      = false;
 }
 
 TelemetryData SensorManager::sample(const uint32_t nowMs) {
@@ -56,10 +92,17 @@ TelemetryData SensorManager::sample(const uint32_t nowMs) {
     }
 
     if (!sensorDetected_ || !backendReady_) {
+        // Self-recovery: reinitialise if the chip stalled
+        if (sensorDetected_ &&
+            (nowMs - backendStartMs_) > kSensorRecoveryMs) {
+            Serial.println("[sensor] reinit attempt");
+            backendReady_ = beginHardwareBackend();
+            resetSignalState();
+        }
         return invalidSample(nowMs);
     }
 
-    // Warmup — drain the FIFO but don't process
+    // Warmup — drain FIFO silently
     if ((nowMs - backendStartMs_) < config::kSensorWarmupMs) {
         sensor_.check();
         while (sensor_.available()) {
@@ -67,63 +110,97 @@ TelemetryData SensorManager::sample(const uint32_t nowMs) {
             sensor_.getFIFORed();
             sensor_.nextSample();
         }
+        lastSampleMs_     = nowMs;
+        lastFifoSampleMs_ = nowMs;
         return invalidSample(nowMs);
     }
 
-    // Drain FIFO and process each sample
+    // Drain FIFO — assign synthetic timestamps 40 ms apart so beat deltas
+    // are meaningful even when multiple samples arrive in one 100 ms drain.
     sensor_.check();
+    bool gotSamples = false;
     while (sensor_.available()) {
         const uint32_t ir  = sensor_.getFIFOIR();
         const uint32_t red = sensor_.getFIFORed();
         sensor_.nextSample();
 
-        lastIrValue_  = ir;
-        lastRedValue_ = red;
-        processSample(ir, red, nowMs);
+        lastSampleMs_ += 40U;
+        if (lastSampleMs_ > nowMs) lastSampleMs_ = nowMs;
+
+        lastIrValue_      = ir;
+        lastRedValue_     = red;
+        lastFifoSampleMs_ = nowMs;
+        gotSamples        = true;
+
+        processSample(ir, red, lastSampleMs_);
     }
 
-    // Debug: print raw IR/Red once every 2 s so the serial monitor shows sensor activity
+    // Watchdog: if finger is present but FIFO is dry for too long, reinit
+    if (!gotSamples && lastIrValue_ >= kIrFingerThreshold &&
+        (nowMs - lastFifoSampleMs_) > kSensorRecoveryMs) {
+        Serial.println("[sensor] FIFO stall — reinit");
+        backendReady_ = beginHardwareBackend();
+        resetSignalState();
+        return invalidSample(nowMs);
+    }
+
+    // Debug print every 2 s
     if ((nowMs - lastDebugPrintMs_) >= 2000U) {
         lastDebugPrintMs_ = nowMs;
-        Serial.printf("[sensor] IR=%lu Red=%lu beats=%u spo2=%u\n",
+        Serial.printf("[sensor] IR=%lu Red=%lu beats=%u spo2=%u valid=%s\n",
                       static_cast<unsigned long>(lastIrValue_),
                       static_cast<unsigned long>(lastRedValue_),
                       static_cast<unsigned int>(hrWindowCount_),
-                      static_cast<unsigned int>(lastSpO2_));
+                      static_cast<unsigned int>(lastSpO2_),
+                      (lastIrValue_ >= kIrFingerThreshold) ? "finger" : "no-finger");
     }
 
-    // No finger on sensor — threshold lowered to 20000 for weaker modules
-    if (lastIrValue_ < 20000) {
+    // No finger — also reset stale state so old beats don't contaminate new session
+    if (lastIrValue_ < kIrFingerThreshold) {
+        if (hrWindowCount_ > 0 || spO2Initialized_) resetSignalState();
         return invalidSample(nowMs);
     }
 
-    // Need at least one beat to report heart rate
-    if (hrWindowCount_ == 0) {
+    // Need at least 2 beats for a stable average
+    if (hrWindowCount_ < 2) {
         return invalidSample(nowMs);
     }
 
-    // Compute averaged heart rate
-    uint32_t hrSum = 0;
-    for (uint8_t i = 0; i < hrWindowCount_; i++) {
-        hrSum += heartRateWindow_[i];
+    // Median-of-8 outlier rejection: sort a copy and take middle values
+    uint16_t sorted[kHrWindowSize];
+    const uint8_t n = hrWindowCount_;
+    for (uint8_t i = 0; i < n; i++) sorted[i] = heartRateWindow_[i];
+    // Simple insertion sort (n ≤ 8, negligible cost)
+    for (uint8_t i = 1; i < n; i++) {
+        uint16_t key = sorted[i];
+        int8_t   j   = static_cast<int8_t>(i) - 1;
+        while (j >= 0 && sorted[j] > key) { sorted[j + 1] = sorted[j]; j--; }
+        sorted[j + 1] = key;
     }
-    const uint16_t avgHr = static_cast<uint16_t>(hrSum / hrWindowCount_);
+    // Use middle 50 % of sorted values (drop lowest and highest quartile)
+    const uint8_t lo  = n / 4;
+    const uint8_t hi  = n - n / 4;
+    uint32_t hrSum  = 0;
+    uint8_t  hrCnt  = 0;
+    for (uint8_t i = lo; i < hi; i++) { hrSum += sorted[i]; hrCnt++; }
+    const uint16_t avgHr = (hrCnt > 0) ? static_cast<uint16_t>(hrSum / hrCnt) : sorted[n / 2];
 
     if (avgHr < config::kHeartRateMinBpm || avgHr > config::kHeartRateMaxBpm) {
         return invalidSample(nowMs);
     }
 
-    uint8_t spo2 = lastSpO2_;
-    if (spo2 < config::kSpo2MinPercent || spo2 > config::kSpo2MaxPercent) {
-        spo2 = 0;
-    }
+    // SpO2 — use EMA-smoothed value; 0 means not yet computed
+    const uint8_t spo2 = (spO2EmaInit_ &&
+                          lastSpO2_ >= config::kSpo2MinPercent &&
+                          lastSpO2_ <= config::kSpo2MaxPercent)
+                         ? lastSpO2_ : 0U;
 
     TelemetryData t{};
     t.timestampMs    = nowMs;
     t.heartRateBpm   = avgHr;
     t.spo2Percent    = spo2;
     t.valid          = (avgHr >= config::kHeartRateMinBpm &&
-                        spo2  >= config::kSpo2MinPercent);
+                        spo2   >= config::kSpo2MinPercent);
     t.simulated      = false;
     t.sensorDetected = true;
     return t;
@@ -131,58 +208,76 @@ TelemetryData SensorManager::sample(const uint32_t nowMs) {
 
 void SensorManager::processSample(const uint32_t ir, const uint32_t red,
                                   const uint32_t nowMs) {
-    // ── Beat detection (SparkFun heartRate library) ──────────────
+    // ── Beat detection ───────────────────────────────────────────────────
     if (checkForBeat(static_cast<int32_t>(ir))) {
         const uint32_t delta = nowMs - lastBeatMs_;
         lastBeatMs_ = nowMs;
 
-        // Valid beat interval: 30–240 BPM → 250 ms – 2000 ms
-        if (delta > 250 && delta < 2000) {
+        // Accept beats in the 30–220 BPM range (272 ms – 2000 ms interval)
+        if (delta >= 272U && delta <= 2000U) {
             const uint16_t bpm = static_cast<uint16_t>(60000U / delta);
             heartRateWindow_[hrWindowCursor_] = bpm;
-            hrWindowCursor_ = (hrWindowCursor_ + 1U) % 4U;
-            if (hrWindowCount_ < 4) hrWindowCount_++;
+            hrWindowCursor_ = (hrWindowCursor_ + 1U) % kHrWindowSize;
+            if (hrWindowCount_ < kHrWindowSize) hrWindowCount_++;
         }
     }
 
-    // ── SpO2 ratio estimation ────────────────────────────────────
+    // ── SpO2 estimation ──────────────────────────────────────────────────
     const float fIr  = static_cast<float>(ir);
     const float fRed = static_cast<float>(red);
 
-    // Bootstrap DC estimates on first valid sample
-    if (!spO2Initialized_ && ir > 50000) {
-        irDcEstimate_   = fIr;
-        redDcEstimate_  = fRed;
-        spO2Initialized_ = true;
+    // Bootstrap DC estimates once signal is strong enough
+    if (!spO2Initialized_) {
+        if (ir >= kSpO2BootstrapIr) {
+            irDcEstimate_    = fIr;
+            redDcEstimate_   = fRed;
+            spO2Initialized_ = true;
+        }
         return;
     }
-    if (!spO2Initialized_) return;
 
-    // Exponential moving average for DC component (tau ≈ 20 samples)
+    // Exponential moving average for DC (tau ≈ 20 samples at 25 Hz)
     irDcEstimate_  = 0.95f * irDcEstimate_  + 0.05f * fIr;
     redDcEstimate_ = 0.95f * redDcEstimate_ + 0.05f * fRed;
 
-    // AC = sample − DC estimate
+    // AC = deviation from DC
     const float irAc  = fIr  - irDcEstimate_;
     const float redAc = fRed - redDcEstimate_;
 
-    // Accumulate AC² for RMS
     irAcSqSum_  += irAc  * irAc;
     redAcSqSum_ += redAc * redAc;
     ratioSampleCount_++;
 
-    // Compute SpO2 every ~50 samples (≈ 2 seconds at 25 Hz)
+    // Compute SpO2 every 50 samples (≈ 2 s at 25 Hz)
     if (ratioSampleCount_ >= 50) {
         if (irDcEstimate_ > 1.0f && redDcEstimate_ > 1.0f) {
             const float irAcRms  = sqrtf(irAcSqSum_  / ratioSampleCount_);
             const float redAcRms = sqrtf(redAcSqSum_ / ratioSampleCount_);
 
-            if (irAcRms > 0.1f) {
-                const float R = (redAcRms / redDcEstimate_) /
-                                (irAcRms  / irDcEstimate_);
-                int spo2 = static_cast<int>(110.0f - 25.0f * R);
-                spo2 = constrain(spo2, 0, 100);
-                lastSpO2_ = static_cast<uint8_t>(spo2);
+            // Modulation depth check — reject weak/artefact signals
+            const float irMod  = irAcRms  / irDcEstimate_;
+            const float redMod = redAcRms / redDcEstimate_;
+
+            if (irMod >= kMinModDepth && redMod >= kMinModDepth && irAcRms > 0.1f) {
+                // Perfusion ratio R = (AC_red/DC_red) / (AC_ir/DC_ir)
+                const float R = redMod / irMod;
+
+                // Maxim AN6410 quadratic calibration curve — significantly more
+                // accurate than the linear 110-25R approximation across the
+                // clinically relevant SpO2 range (70–100 %).
+                // SpO2 = -45.060·R² + 30.354·R + 94.845
+                const float spo2f = -45.060f * R * R + 30.354f * R + 94.845f;
+                const int   spo2i = static_cast<int>(spo2f + 0.5f);  // round
+                const uint8_t raw = static_cast<uint8_t>(constrain(spo2i, 0, 100));
+
+                // EMA smoothing to suppress per-window jitter
+                if (!spO2EmaInit_) {
+                    spO2Ema_      = static_cast<float>(raw);
+                    spO2EmaInit_  = true;
+                } else {
+                    spO2Ema_ = kSpO2EmaAlpha * raw + (1.0f - kSpO2EmaAlpha) * spO2Ema_;
+                }
+                lastSpO2_ = static_cast<uint8_t>(spO2Ema_ + 0.5f);
             }
         }
         irAcSqSum_        = 0.0f;

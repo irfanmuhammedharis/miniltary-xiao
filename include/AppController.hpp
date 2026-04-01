@@ -38,7 +38,6 @@ class AppController {
     void gpsTask();
 
     void handleButtonEvent(const ButtonEvent& event);
-    void cycleScreen();
     void sendCommand(CommandType cmd, uint32_t nowMs);
     void clearCommand(uint32_t nowMs);
     void seedDeviceId();
@@ -64,8 +63,10 @@ class AppController {
     TaskHandle_t diagnosticsTaskHandle_{nullptr};
     TaskHandle_t gpsTaskHandle_        {nullptr};
 
-    char    deviceId_[config::kDeviceIdCapacity]{};
-    uint8_t selectedCommandIndex_{0};  // 0–8 → CommandType 1–9
+    char     deviceId_[config::kDeviceIdCapacity]{};
+    uint8_t  selectedCommandIndex_{0};   // 0–8 → CommandType 1–9
+    uint32_t lastButtonMs_{0};           // last button activity timestamp
+    bool     lastTelemetryValid_{false}; // tracks finger detect transition
 };
 
 }  // namespace app

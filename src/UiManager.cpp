@@ -56,12 +56,16 @@ void UiManager::render(const SystemSnapshot& snapshot) {
 // Line 3:  "Sensor:live  [SIM]"
 // ---------------------------------------------------------------------------
 void UiManager::renderHome(const SystemSnapshot& snapshot) {
-    // Line 0: header + quick telemetry
-    display_.print("HOME");
-    display_.print(" HR:");
-    display_.print(snapshot.telemetry.heartRateBpm);
-    display_.print(" SpO2:");
-    display_.println(snapshot.telemetry.spo2Percent);
+    // Line 0: header + quick telemetry (show -- when no finger)
+    if (snapshot.telemetry.valid) {
+        display_.print("HR:");
+        display_.print(snapshot.telemetry.heartRateBpm);
+        display_.print("bpm SpO2:");
+        display_.print(snapshot.telemetry.spo2Percent);
+        display_.println('%');
+    } else {
+        display_.println("HOME  HR:-- SpO2:--%");
+    }
 
     // Lines 1–2: GPS
     if (snapshot.gps.valid) {
@@ -90,9 +94,15 @@ void UiManager::renderHome(const SystemSnapshot& snapshot) {
     }
 
     // Line 3: sensor status
-    display_.print("Sensor:");
-    display_.print(snapshot.telemetry.sensorDetected ? "live" : "no");
-    if (snapshot.telemetry.simulated) display_.print(" SIM");
+    if (snapshot.telemetry.simulated) {
+        display_.print("Sensor:SIM");
+    } else if (!snapshot.telemetry.sensorDetected) {
+        display_.print("Sensor:NOT FOUND");
+    } else if (!snapshot.telemetry.valid) {
+        display_.print("Place finger...");
+    } else {
+        display_.print("Sensor:live");
+    }
     display_.println();
 }
 
@@ -115,7 +125,9 @@ void UiManager::renderCommandMenu(const SystemSnapshot& snapshot) {
     // Compute the top of the visible window
     uint8_t topIdx = 0;
     if (sel >= kVisibleRows) topIdx = sel - kVisibleRows + 1;
-    if (topIdx + kVisibleRows > total) topIdx = total - kVisibleRows;
+    // Guard unsigned underflow: only clamp when there are enough items
+    if (total >= kVisibleRows && topIdx + kVisibleRows > total)
+        topIdx = total - kVisibleRows;
 
     // ── Rows 0-2: command list ────────────────────────────────────
     for (uint8_t row = 0; row < kVisibleRows; row++) {
@@ -162,6 +174,12 @@ void UiManager::renderCommandMenu(const SystemSnapshot& snapshot) {
 //   Row 3:  "NAV=back  SOS=resend"
 // ---------------------------------------------------------------------------
 void UiManager::renderActiveCommand(const SystemSnapshot& snap) {
+    // Command may have expired between screen switch and render — fall back
+    if (snap.command.activeCommand == CommandType::None) {
+        renderHome(snap);
+        return;
+    }
+
     const char* label = toString(snap.command.activeCommand);
     const size_t len  = strlen(label);
 
@@ -226,8 +244,9 @@ void UiManager::renderDiagnostics(const SystemSnapshot& snapshot) {
 // Serial fallback (no OLED)
 // ---------------------------------------------------------------------------
 void UiManager::renderConsoleFallback(const SystemSnapshot& snapshot) {
-    if ((snapshot.diagnostics.uptimeMs - lastConsoleRenderMs_) < 2000U) return;
-    lastConsoleRenderMs_ = snapshot.diagnostics.uptimeMs;
+    const uint32_t nowMs = millis();
+    if ((nowMs - lastConsoleRenderMs_) < 2000U) return;
+    lastConsoleRenderMs_ = nowMs;
 
     Serial.printf(
         "[ui] screen=%s hr=%u spo2=%u net=%s cmd=%s "

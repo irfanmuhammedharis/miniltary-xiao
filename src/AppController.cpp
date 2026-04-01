@@ -17,6 +17,8 @@ void AppController::begin() {
     pinMode(config::kLedPin, OUTPUT);
     digitalWrite(config::kLedPin, LOW);
 
+    lastButtonMs_ = millis();  // prevent instant Diagnostics-timeout on boot
+
     seedDeviceId();
 
     systemState_.begin();
@@ -97,6 +99,15 @@ void AppController::sensorTask() {
         const TelemetryData tele = sensorManager_.sample(nowMs);
         systemState_.updateTelemetry(tele);
 
+        // Finger just placed → switch to Home screen to show live vitals
+        if (tele.valid && !lastTelemetryValid_) {
+            const UiScreen cur = systemState_.snapshot().ui.screen;
+            if (cur != UiScreen::ActiveCommand && cur != UiScreen::CommandMenu) {
+                systemState_.setUiScreen(UiScreen::Home);
+            }
+        }
+        lastTelemetryValid_ = tele.valid;
+
         // Slow loop: enqueue to network every kSensorTaskPeriodMs (1 s)
         if ((nowMs - lastReportMs) >= config::kSensorTaskPeriodMs) {
             lastReportMs = nowMs;
@@ -126,8 +137,11 @@ void AppController::networkTask() {
             snap.command.activeCommand != CommandType::None) {
             if (networkManager_.enqueueCommand(snap.command.activeCommand,
                                                nowMs, deviceId_, snap.gps)) {
+                // Re-read fresh state to avoid overwriting a newer command
+                // that may have been set between snapshot and now
+                const CommandState fresh = systemState_.snapshot().command;
                 systemState_.updateCommand(
-                    commandManager_.markTransmitted(snap.command));
+                    commandManager_.markTransmitted(fresh));
             } else {
                 systemState_.incrementNetworkError();
             }
@@ -152,6 +166,15 @@ void AppController::networkTask() {
 void AppController::uiTask() {
     TickType_t lastWake = xTaskGetTickCount();
     for (;;) {
+        const uint32_t nowMs = millis();
+        // Return to Home after 30 s of button inactivity from any screen
+        // except ActiveCommand (which has its own expiry logic).
+        const SystemSnapshot snap = systemState_.snapshot();
+        if (snap.ui.screen != UiScreen::ActiveCommand &&
+            snap.ui.screen != UiScreen::Home &&
+            (nowMs - lastButtonMs_) > 30000U) {
+            systemState_.setUiScreen(UiScreen::Home);
+        }
         uiManager_.render(systemState_.snapshot());
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(config::kUiTaskPeriodMs));
     }
@@ -204,7 +227,7 @@ void AppController::diagnosticsTask() {
 
         Serial.printf(
             "[diag] device=%s up=%lus screen=%s hr=%u spo2=%u net=%s "
-            "tx=%lu rx=%lu cmd=%s gps=%s heap=%lu\n",
+            "tx=%lu rx=%lu cmd=%s gps=%s cam=%s pan=%u heap=%lu\n",
             snap.deviceId,
             static_cast<unsigned long>(snap.diagnostics.uptimeMs / 1000U),
             toString(snap.ui.screen),
@@ -215,6 +238,8 @@ void AppController::diagnosticsTask() {
             static_cast<unsigned long>(snap.network.messagesReceived),
             toString(snap.command.activeCommand),
             snap.gps.valid ? "fix" : "no-fix",
+            snap.camera.reachable ? "UP" : "DOWN",
+            static_cast<unsigned int>(snap.camera.panDegrees),
             static_cast<unsigned long>(snap.diagnostics.freeHeapBytes));
 
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(config::kDiagnosticsTaskPeriodMs));
@@ -226,66 +251,40 @@ void AppController::diagnosticsTask() {
 // ---------------------------------------------------------------------------
 void AppController::handleButtonEvent(const ButtonEvent& event) {
     systemState_.incrementButtonEvents();
+    lastButtonMs_ = event.eventMs;
     const SystemSnapshot snap = systemState_.snapshot();
 
-    // ── Up button ────────────────────────────────────────────────────────────
-    if (event.button == ButtonId::Up) {
-        if (event.type == ButtonEventType::LongPress) {
-            // Long Up → return to Home
-            systemState_.setUiScreen(UiScreen::Home);
-        } else {
-            // Short Up → switch to CommandMenu if not already there, then scroll up
-            if (snap.ui.screen != UiScreen::CommandMenu) {
-                systemState_.setUiScreen(UiScreen::CommandMenu);
-            } else if (selectedCommandIndex_ > 0) {
-                selectedCommandIndex_--;
-                systemState_.setSelectedCommandIndex(selectedCommandIndex_);
-            }
-        }
-        return;
-    }
-
-    // ── Down button ──────────────────────────────────────────────────────────
-    if (event.button == ButtonId::Down) {
-        if (event.type == ButtonEventType::LongPress) {
-            // Long Down → jump to Diagnostics
-            systemState_.setUiScreen(UiScreen::Diagnostics);
-        } else {
-            // Short Down → switch to CommandMenu if not already there, then scroll down
-            if (snap.ui.screen != UiScreen::CommandMenu) {
-                systemState_.setUiScreen(UiScreen::CommandMenu);
-            } else if (selectedCommandIndex_ < config::kCommandCount - 1U) {
-                selectedCommandIndex_++;
-                systemState_.setSelectedCommandIndex(selectedCommandIndex_);
-            }
-        }
-        return;
-    }
-
-    // ── Select button ────────────────────────────────────────────────────────
-    if (event.button == ButtonId::Select) {
-        if (event.type == ButtonEventType::LongPress) {
-            // Long Select → emergency SOS regardless of current selection
+    // Long press: only Select triggers an action (emergency SOS).
+    // Up/Down long press is intentionally ignored — screen changes are
+    // handled exclusively by the 30-second idle timer so buttons never
+    // jump to Diagnostics or Home while the user is actively navigating.
+    if (event.type == ButtonEventType::LongPress) {
+        if (event.button == ButtonId::Select)
             sendCommand(CommandType::SosImmediateHelp, event.eventMs);
-        } else {
-            // Short Select → send the currently highlighted command (index 0–8 → type 1–9)
-            const auto cmd = static_cast<CommandType>(selectedCommandIndex_ + 1U);
-            sendCommand(cmd, event.eventMs);
-        }
+        return;
     }
-}
 
-void AppController::cycleScreen() {
-    const SystemSnapshot snap = systemState_.snapshot();
-    UiScreen next = UiScreen::Home;
-    switch (snap.ui.screen) {
-        case UiScreen::Home:          next = UiScreen::CommandMenu;  break;
-        case UiScreen::CommandMenu:   next = UiScreen::Network;      break;
-        case UiScreen::Network:       next = UiScreen::Diagnostics;  break;
-        case UiScreen::ActiveCommand: next = UiScreen::Home;         break;  // NAV = back
-        case UiScreen::Diagnostics:   default: next = UiScreen::Home; break;
+    // Short press while not on CommandMenu → open menu first
+    if (snap.ui.screen != UiScreen::CommandMenu) {
+        systemState_.setUiScreen(UiScreen::CommandMenu);
+        return;
     }
-    systemState_.setUiScreen(next);
+
+    // Short press within CommandMenu: scroll or send
+    if (event.button == ButtonId::Up) {
+        if (selectedCommandIndex_ > 0) {
+            selectedCommandIndex_--;
+            systemState_.setSelectedCommandIndex(selectedCommandIndex_);
+        }
+    } else if (event.button == ButtonId::Down) {
+        if (selectedCommandIndex_ < config::kCommandCount - 1U) {
+            selectedCommandIndex_++;
+            systemState_.setSelectedCommandIndex(selectedCommandIndex_);
+        }
+    } else if (event.button == ButtonId::Select) {
+        const auto cmd = static_cast<CommandType>(selectedCommandIndex_ + 1U);
+        sendCommand(cmd, event.eventMs);
+    }
 }
 
 // ---------------------------------------------------------------------------

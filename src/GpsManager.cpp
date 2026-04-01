@@ -65,20 +65,24 @@ bool GpsManager::parseRmc(const char* line) {
     char lonStr[16]{};
     char ewStr[4]{};
 
+    // Default to invalid — only set true on a complete, validated fix
+    data_.valid = false;
+
     if (!getField(line, 1, status, sizeof(status)))  return false;
 
     // Check fix status before extracting position fields.
-    // When fix is void ('V'), lat/lon fields are often empty, which would
-    // cause getField() to return false and skip setting valid = false.
-    if (status[0] != 'A') {
-        data_.valid = false;
-        return true;  // parsed OK, just no fix
-    }
+    // When fix is void ('V'), lat/lon fields are often empty.
+    if (status[0] != 'A') return true;  // parsed OK, just no fix
 
     if (!getField(line, 2, latStr, sizeof(latStr)))  return false;
     if (!getField(line, 3, nsStr,  sizeof(nsStr)))   return false;
     if (!getField(line, 4, lonStr, sizeof(lonStr)))  return false;
     if (!getField(line, 5, ewStr,  sizeof(ewStr)))   return false;
+
+    // Validate fields look numeric before calling atof — atof("") returns 0.0
+    // silently, which would map to 0°N 0°E (Gulf of Guinea).
+    if (latStr[0] < '0' || latStr[0] > '9') return false;
+    if (lonStr[0] < '0' || lonStr[0] > '9') return false;
 
     const float rawLat = atof(latStr);
     const float rawLon = atof(lonStr);

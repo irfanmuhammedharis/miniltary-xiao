@@ -157,17 +157,19 @@ const char kPortalPage[] PROGMEM = R"html(
       background:rgba(255,255,255,.07); border:1px solid var(--line);
       color:var(--ink);
     }
-    button.active-cmd {
-      outline: 2px solid var(--accent2);
-      filter: brightness(1.15);
+    /* ── sos log ── */
+    .sos-log { max-height:300px; overflow-y:auto; }
+    .sos-entry {
+      display:flex; align-items:center; justify-content:space-between;
+      gap:12px; padding:10px 12px; border-radius:10px;
+      border:1px solid var(--line); background:rgba(255,255,255,.03);
+      margin-bottom:8px;
     }
-
-    /* ── command grid ── */
-    .cmd-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }
-    .cmd-section-title {
-      font-size:11px; text-transform:uppercase; letter-spacing:.18em;
-      color:var(--muted); margin-bottom:10px;
-    }
+    .sos-entry.urgent { border-color:rgba(224,60,60,.4); background:rgba(224,60,60,.08); }
+    .sos-entry .sos-text { flex:1; font-weight:600; font-size:13px; }
+    .sos-entry .sos-idx  { color:var(--muted); font-size:11px; min-width:28px; }
+    .sos-entry .sos-time { color:var(--muted); font-size:11px; white-space:nowrap; }
+    .sos-empty { color:var(--muted); font-size:13px; text-align:center; padding:24px 0; }
 
     /* ── stats row ── */
     .stats-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; }
@@ -256,9 +258,9 @@ const char kPortalPage[] PROGMEM = R"html(
     <div class="card">
       <div class="card-title">Live Feed</div>
       <div class="cam-shell">
-        <img id="cameraFeed" class="cam-feed" alt="Camera stream" src="__STREAM__">
+        <img id="cameraFeed" class="cam-feed" alt="Camera stream">
         <div class="cam-overlay">
-          <span>MJPEG stream</span>
+          <span id="streamMode">—</span>
           <span id="streamLabel" style="color:var(--muted)">__STREAM__</span>
         </div>
       </div>
@@ -298,24 +300,11 @@ const char kPortalPage[] PROGMEM = R"html(
     </div>
   </div>
 
-  <!-- ── tactical commands ── -->
+  <!-- ── received sos messages ── -->
   <div class="card">
-    <div class="cmd-section-title">Tactical Commands</div>
-    <div class="cmd-grid">
-      <button class="ok-btn"  data-cmd="1">✔ Mission completed</button>
-      <button                 data-cmd="2">⚑ Need backup</button>
-      <button                 data-cmd="3">👁 Enemy spotted</button>
-      <button                 data-cmd="4">⚠ Area not safe</button>
-      <button class="danger"  data-cmd="5">🆘 SOS – Need immediate help</button>
-      <button                 data-cmd="6">🩹 I am injured</button>
-      <button class="danger"  data-cmd="7">🔴 Under attack</button>
-      <button                 data-cmd="8">📍 Sharing my location</button>
-      <button                 data-cmd="9">🛑 Holding position</button>
-      <button class="ghost"   data-cmd="0">✖ Clear command</button>
-    </div>
-    <div style="margin-top:12px;color:var(--muted);font-size:12px">
-      Active: <strong id="activeCmdLabel">None</strong>
-      &nbsp;·&nbsp; Sent: <span id="cmdSentLabel">0</span>
+    <div class="card-title">Received SOS Messages</div>
+    <div id="sosLog" class="sos-log">
+      <div class="sos-empty">No messages received yet</div>
     </div>
   </div>
 
@@ -343,14 +332,65 @@ const ui = {
   sliderEcho:   document.getElementById('sliderEcho'),
   cameraFeed:   document.getElementById('cameraFeed'),
   streamLabel:  document.getElementById('streamLabel'),
-  activeCmdLabel: document.getElementById('activeCmdLabel'),
-  cmdSentLabel:   document.getElementById('cmdSentLabel'),
+  streamMode:   document.getElementById('streamMode'),
 };
+
+// ── camera feed setup ──────────────────────────────────────────────────────
+// iOS Safari does not support MJPEG in <img> — use JS snapshot polling instead.
+const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+let snapshotTimer = null;
+let currentStreamUrl = '';
+let currentSnapUrl   = '';
+
+function startFeed(streamUrl) {
+  const snapUrl = streamUrl.replace(':81/stream', '/snapshot');
+  currentStreamUrl = streamUrl;
+  currentSnapUrl   = snapUrl;
+  if (isSafari) {
+    ui.streamMode.textContent = 'Snapshot (Safari)';
+    if (!snapshotTimer) {
+      snapshotTimer = setInterval(() => {
+        ui.cameraFeed.src = snapUrl + '?t=' + Date.now();
+      }, 300);
+    }
+  } else {
+    ui.streamMode.textContent = 'MJPEG stream';
+    if (ui.cameraFeed.getAttribute('src') !== streamUrl) {
+      ui.cameraFeed.src = streamUrl;
+    }
+    if (snapshotTimer) { clearInterval(snapshotTimer); snapshotTimer = null; }
+  }
+}
+// ──────────────────────────────────────────────────────────────────────────
 
 let isDragging = false;
 let panLockUntil = 0;
 let lastActiveCmdIdx = 0;
+let lastCmdSentCount = -1;
 let alertDismissTimer = null;
+const sosLog = [];
+const kSosLogMax = 20;
+const kUrgentCmds = [5, 7]; // SOS, Under attack
+
+function addSosEntry(cmdIdx, cmdName) {
+  sosLog.unshift({ cmdIdx, cmdName, time: new Date().toLocaleTimeString() });
+  if (sosLog.length > kSosLogMax) sosLog.length = kSosLogMax;
+  renderSosLog();
+}
+
+function renderSosLog() {
+  const el = document.getElementById('sosLog');
+  if (sosLog.length === 0) {
+    el.innerHTML = '<div class="sos-empty">No messages received yet</div>';
+    return;
+  }
+  el.innerHTML = sosLog.map((m, i) =>
+    '<div class="sos-entry' + (kUrgentCmds.includes(m.cmdIdx) ? ' urgent' : '') + '">' +
+    '<span class="sos-idx">#' + (sosLog.length - i) + '</span>' +
+    '<span class="sos-text">' + m.cmdName + '</span>' +
+    '<span class="sos-time">' + m.time + '</span></div>'
+  ).join('');
+}
 
 function showCmdAlert(text) {
   const el = document.getElementById('cmdAlert');
@@ -375,16 +415,19 @@ async function refreshStatus() {
   try {
     const d = await apiFetch('/api/status');
 
-    // ── command change alert (no page refresh needed) ──
-    const cmdIdx = d.activeCmdIndex || 0;
-    if (cmdIdx !== lastActiveCmdIdx) {
-      if (cmdIdx !== 0) {
-        showCmdAlert('\u26a0 TACTICAL COMMAND: ' + (d.activeCmd || 'Unknown'));
-      } else {
-        dismissAlert();
-      }
-      lastActiveCmdIdx = cmdIdx;
+    // ── command change — alert banner + persistent log ──
+    // Use cmdSentCount (monotone) so re-sending the same command still logs a new entry,
+    // and so a command that expires+resends within one poll interval is also caught.
+    const cmdIdx   = d.activeCmdIndex || 0;
+    const sentCount = d.cmdSentCount  || 0;
+    if (sentCount !== lastCmdSentCount && cmdIdx !== 0) {
+      const label = d.activeCmd || 'Unknown';
+      showCmdAlert('\u26a0 ' + label);
+      addSosEntry(cmdIdx, label);
     }
+    if (cmdIdx === 0 && lastActiveCmdIdx !== 0) dismissAlert();
+    lastActiveCmdIdx  = cmdIdx;
+    lastCmdSentCount  = sentCount;
 
     ui.heartRate.textContent  = d.heartRate;
     ui.spo2.textContent       = d.spo2;
@@ -397,13 +440,10 @@ async function refreshStatus() {
     ui.cmdSentVal.textContent   = d.cmdSentCount;
     ui.msgVal.textContent       = d.messagesTx + '/' + d.messagesRx;
     ui.uptimeVal.textContent    = Math.floor(d.uptimeMs/1000) + 's';
-    ui.activeCmdLabel.textContent = d.activeCmd || 'None';
-    ui.cmdSentLabel.textContent   = d.cmdSentCount;
 
     // Stream
     ui.streamLabel.textContent = d.cameraStreamUrl;
-    if (ui.cameraFeed.getAttribute('src') !== d.cameraStreamUrl)
-      ui.cameraFeed.setAttribute('src', d.cameraStreamUrl);
+    if (d.cameraStreamUrl) startFeed(d.cameraStreamUrl);
 
     // Servo
     if (!isDragging && Date.now() > panLockUntil) {
@@ -431,19 +471,9 @@ async function refreshStatus() {
       ui.gpsLink.href = '#';
     }
 
-    // Highlight active command button
-    document.querySelectorAll('[data-cmd]').forEach(btn => {
-      btn.classList.toggle('active-cmd',
-        btn.dataset.cmd == d.activeCmdIndex && d.activeCmdIndex != '0');
-    });
   } catch(_) {
     ui.cameraState.textContent = 'Portal error';
   }
-}
-
-async function sendCommand(idx) {
-  await apiFetch('/api/command?index=' + encodeURIComponent(idx), { method:'POST' });
-  refreshStatus();
 }
 
 async function sendPan(val) {
@@ -463,7 +493,6 @@ ui.panSlider.addEventListener('input',  e => ui.sliderEcho.textContent = e.targe
 ui.panSlider.addEventListener('change', e => sendPan(e.target.value));
 
 document.querySelectorAll('[data-pan]').forEach(b => b.addEventListener('click', () => sendPan(b.dataset.pan)));
-document.querySelectorAll('[data-cmd]').forEach(b => b.addEventListener('click', () => sendCommand(b.dataset.cmd)));
 
 refreshStatus();
 setInterval(refreshStatus, 1200);
@@ -665,10 +694,11 @@ void PortalManager::pollCamera(const uint32_t nowMs) {
     http.setTimeout(config::kCameraHttpTimeoutMs);
     const int code = http.GET();
     if (code >= 200 && code < 300) {
+        Serial.printf("[camera] poll OK code=%d\n", code);
         parseCameraStatus(http.getString(), nowMs);
-    } else if (takeStateLock()) {
-        cameraState_.reachable = false;
-        giveStateLock();
+    } else {
+        Serial.printf("[camera] poll FAIL code=%d url=%s\n", code, url.c_str());
+        if (takeStateLock()) { cameraState_.reachable = false; giveStateLock(); }
     }
     http.end();
 }
@@ -713,7 +743,7 @@ String PortalManager::makeStatusJson() const {
         static_cast<unsigned int>(snap.telemetry.spo2Percent),
         snap.telemetry.valid
             ? (snap.telemetry.simulated ? "Simulation mode" : "Sensor live")
-            : "Sensor not ready",
+            : (snap.telemetry.sensorDetected ? "Place finger on sensor" : "Sensor not detected"),
         toString(snap.network.state),
         toString(snap.command.activeCommand),
         static_cast<unsigned int>(snap.command.activeCommand),
