@@ -42,6 +42,16 @@ constexpr uint32_t kGpsTaskPeriodMs         = 200;
 constexpr uint32_t kDiagnosticsTaskPeriodMs = 5000;
 constexpr uint32_t kHeartbeatIntervalMs     = 2000;
 constexpr uint32_t kHeartbeatTimeoutMs      = 8000;
+
+// HaLow module startup configuration
+// Adjust to match your regulatory domain and module firmware.
+// NRC7292 channel plan: US=916.5 MHz, EU=868.1 MHz, JP=923.5 MHz
+constexpr uint32_t kHalowModuleBootMs       = 150;   // wait after UART open before first AT
+constexpr uint32_t kHalowCmdTimeoutMs       = 600;   // max ms to wait for "OK" per command
+constexpr uint8_t  kHalowMcs               = 0;     // MCS0 = ~150 kbps, maximum range
+constexpr uint8_t  kHalowTxPowerDbm        = 20;    // dBm (cap at your regulatory limit)
+constexpr char     kHalowCountry[]          = "US";  // regulatory domain: US / EU / JP
+constexpr char     kHalowFreqMhz[]          = "916.5"; // channel centre frequency
 constexpr uint32_t kCommandHoldMs           = 15000;
 constexpr uint32_t kCameraPollMs            = 3000;
 constexpr uint32_t kCameraHttpTimeoutMs     = 350;

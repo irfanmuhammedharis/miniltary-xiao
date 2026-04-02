@@ -2,6 +2,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace app {
 
@@ -19,6 +21,10 @@ void NetworkManager::begin(const char* deviceId) {
     Serial.printf("[network] uart=%lu tx=%u rx=%u\n",
                   static_cast<unsigned long>(config::kHalowUartBaud),
                   config::kHalowTxPin, config::kHalowRxPin);
+
+    // Give the module time to boot its UART bridge before sending AT commands
+    vTaskDelay(pdMS_TO_TICKS(config::kHalowModuleBootMs));
+    configureModule();
 }
 
 bool NetworkManager::enqueueTelemetry(const TelemetryData& telemetry,
@@ -183,6 +189,99 @@ void NetworkManager::sendLine(const char* line) {
     halowSerial_.print(line);
     halowSerial_.print('\n');
     Serial.printf("[halow-tx] %s\n", line);
+}
+
+void NetworkManager::configureModule() {
+    // Sends a blocking AT startup sequence to configure the HaLow module for
+    // maximum range: 1 MHz channel bandwidth, MCS0 (~150 kbps), max TX power.
+    //
+    // Syntax below is for the NewraComm NRC7292.
+    // For a Morse Micro MM6108 replace with:
+    //   AT+HALOW_BW=1MHZ  / AT+HALOW_MCS=0  / AT+HALOW_TXPWR=20  / AT+HALOW_CONNECT
+    //
+    // Each command is sent in sequence; we wait up to kHalowCmdTimeoutMs for
+    // an "OK" response before moving on.  The LINK_UP response from the final
+    // connect command is handled by the normal serviceIncoming() path.
+
+    // Helper: send one AT command and wait for OK (blocking, called at boot).
+    auto sendAT = [this](const char* cmd) -> bool {
+        halowSerial_.print(cmd);
+        halowSerial_.print("\r\n");
+        Serial.printf("[halow-cfg] >> %s\n", cmd);
+
+        const uint32_t deadline = millis() + config::kHalowCmdTimeoutMs;
+        char   lineBuf[64]{};
+        size_t lineLen = 0;
+
+        while (millis() < deadline) {
+            while (halowSerial_.available() > 0) {
+                const char c = static_cast<char>(halowSerial_.read());
+                if (c == '\r') continue;
+                if (c == '\n') {
+                    lineBuf[lineLen] = '\0';
+                    if (lineLen > 0)
+                        Serial.printf("[halow-cfg] << %s\n", lineBuf);
+                    if (strstr(lineBuf, "OK") != nullptr)    return true;
+                    if (strstr(lineBuf, "ERROR") != nullptr) return false;
+                    lineLen = 0;
+                } else if (lineLen < sizeof(lineBuf) - 1U) {
+                    lineBuf[lineLen++] = c;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        Serial.printf("[halow-cfg] timeout waiting for OK after: %s\n", cmd);
+        return false;  // timed out — continue anyway, link may still come up
+    };
+
+    // Liveness check
+    if (!sendAT("AT")) {
+        Serial.println("[halow-cfg] module not responding — skipping config");
+        return;
+    }
+    status_.moduleDetected = true;
+
+    // ── NRC7292 long-range configuration sequence ──────────────────────────
+    // 1. Select Sub-1 GHz 802.11ah band
+    sendAT("AT+WBAND=S1G");
+
+    // 2. Regulatory domain — must match your country (US / EU / JP)
+    {
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "AT+WCOUNTRY=%s", config::kHalowCountry);
+        sendAT(cmd);
+    }
+
+    // 3. Channel centre frequency (1 MHz channel for maximum range)
+    {
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "AT+WFREQ=%s", config::kHalowFreqMhz);
+        sendAT(cmd);
+    }
+
+    // 4. Force 1 MHz channel bandwidth (longest range in 802.11ah)
+    sendAT("AT+WBANDWIDTH=1");
+
+    // 5. MCS0 — lowest data rate (~150 kbps), highest link budget
+    {
+        char cmd[24];
+        snprintf(cmd, sizeof(cmd), "AT+WMCS=%u", config::kHalowMcs);
+        sendAT(cmd);
+    }
+
+    // 6. Maximum TX power
+    {
+        char cmd[24];
+        snprintf(cmd, sizeof(cmd), "AT+WTXPOWER=%u", config::kHalowTxPowerDbm);
+        sendAT(cmd);
+    }
+
+    // 7. Station mode then connect — LINK_UP arrives asynchronously and is
+    //    picked up by the normal serviceIncoming() / handleLine() path.
+    sendAT("AT+WMODE=STA");
+    sendAT("AT+WCONN");
+
+    Serial.println("[halow-cfg] startup sequence complete — waiting for LINK_UP");
 }
 
 void NetworkManager::populateDeviceId(char* dst, const size_t len,

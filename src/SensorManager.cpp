@@ -20,8 +20,9 @@ constexpr uint32_t kSpO2BootstrapIr   = 15000U;
 // present, assume the chip has stalled and reinitialise.
 constexpr uint32_t kSensorRecoveryMs  = 20000U;
 // Minimum AC/DC modulation depth to accept a SpO2 computation.
-// Below ~0.5 % the signal is too weak — likely motion artefact or poor contact.
-constexpr float    kMinModDepth       = 0.005f;
+// 0.3 % threshold: low enough to accept poorly-perfused fingers while still
+// rejecting true no-contact noise (which typically shows < 0.1 % modulation).
+constexpr float    kMinModDepth       = 0.003f;
 // EMA alpha for SpO2 smoothing (≈ 4-sample time constant)
 constexpr float    kSpO2EmaAlpha      = 0.25f;
 }  // namespace
@@ -55,13 +56,14 @@ void SensorManager::begin(TwoWire& wire) {
 }
 
 bool SensorManager::beginHardwareBackend() {
-    // ledBrightness=0x3F (~12.5 mA) — 0x7F caused ADC saturation (IR=262143)
-    //   when finger pressed directly on sensor, giving flat line, no beats.
-    // adcRange=16384 — 4× larger full-scale prevents saturation; same 18-bit
-    //   ADC now spans 4× more signal before clipping.
+    // ledBrightness=0x7F (~25 mA) — adcRange=16384 gives 4× full-scale headroom
+    //   over the old 4096 setting, so 0x7F no longer saturates (previous
+    //   saturation at IR=262143 was with adcRange=4096; now safe up to 16384 FSR).
+    //   Doubling brightness doubles AC pulsatile amplitude, improving SpO2 ratio
+    //   SNR and beat-detection reliability.
     // sampleAverage=4, ledMode=2 (Red+IR), sampleRate=100 (25 Hz effective),
     // pulseWidth=411 (18-bit resolution)
-    sensor_.setup(0x3F, 4, 2, 100, 411, 16384);
+    sensor_.setup(0x7F, 4, 2, 100, 411, 16384);
     backendStartMs_   = millis();
     lastFifoSampleMs_ = backendStartMs_;
     return true;
@@ -261,6 +263,18 @@ void SensorManager::processSample(const uint32_t ir, const uint32_t red,
             if (irMod >= kMinModDepth && redMod >= kMinModDepth && irAcRms > 0.1f) {
                 // Perfusion ratio R = (AC_red/DC_red) / (AC_ir/DC_ir)
                 const float R = redMod / irMod;
+
+                // Sanity-check R before applying the calibration curve.
+                // Values outside [0.4, 1.8] are physically impossible for human
+                // SpO2 (70–100 %) and indicate motion artifact or poor contact.
+                // Skipping these prevents the EMA from being poisoned by
+                // outlier windows.
+                if (R < 0.4f || R > 1.8f) {
+                    irAcSqSum_        = 0.0f;
+                    redAcSqSum_       = 0.0f;
+                    ratioSampleCount_ = 0;
+                    return;
+                }
 
                 // Maxim AN6410 quadratic calibration curve — significantly more
                 // accurate than the linear 110-25R approximation across the

@@ -31,6 +31,9 @@ class NetworkManager {
     void sendLine(const char* line);
     void populateDeviceId(char* destination, size_t length,
                           const char* source) const;
+    // Sends the startup AT sequence to put the module into
+    // long-range mode (MCS0, 1 MHz BW, max TX power).
+    void configureModule();
 
     HardwareSerial halowSerial_;
     QueueHandle_t  outboundQueue_{nullptr};
